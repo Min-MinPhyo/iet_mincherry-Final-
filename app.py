@@ -941,30 +941,37 @@ def logout():
     flash(LANGUAGES.get(lang, LANGUAGES["en"]).get("logout_success", "Logged out!"), "success")
     return redirect(url_for("login"))
 # saving goal testing dashboard
+import sqlite3
+from flask import Flask, render_template, request, session, redirect, url_for, flash
+from datetime import datetime, timedelta
+import math
+
 @app.route("/dashboard")
 def dashboard():
     if "user_id" not in session:
         return redirect(url_for("login"))
+    
     user_id = session["user_id"]
     
-    #Filter & Pagination Parameters ---
+    # 1. Pagination Parameters (Independent)
+    inc_page = request.args.get('inc_page', 1, type=int)
+    exp_page = request.args.get('exp_page', 1, type=int)
+    per_page = 5
+    
+    # Offset များကို သီးသန့်တွက်ချက်ပါ
+    inc_offset = (inc_page - 1) * per_page
+    exp_offset = (exp_page - 1) * per_page
+    
+    # 2. Filter Parameters
     start_date = request.args.get("start_date")
     end_date = request.args.get("end_date")
     filter_type = request.args.get("filter")
     
-    page = request.args.get("page", 1, type=int)
-    per_page = 5
-    offset = (page - 1) * per_page
-    
-
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
     today = datetime.today()
     this_month = today.strftime('%Y-%m')
     last_month = (today.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')
-    
+
     # Fast Filter Logic
-    # 1. Quick Filter Logic (String အဖြစ် အရင်သတ်မှတ်ပါ)
     if filter_type == "weekly":
         start_date = (today - timedelta(days=today.weekday())).strftime("%Y-%m-%d")
         end_date = today.strftime("%Y-%m-%d")
@@ -975,134 +982,87 @@ def dashboard():
         start_date = today.replace(month=1, day=1).strftime("%Y-%m-%d")
         end_date = today.strftime("%Y-%m-%d")
 
-    # 2. Date Validation (Indentation ကို အပြင်ထုတ်လိုက်ပါ)
+    # Date Validation
     if start_date and end_date:
         try:
-            # String ဖြစ်နေရင် နှိုင်းယှဉ်ဖို့အတွက် Date Object ခေတ္တပြောင်းပါ
-            s_dt = datetime.strptime(start_date, '%Y-%m-%d') if isinstance(start_date, str) else start_date
-            e_dt = datetime.strptime(end_date, '%Y-%m-%d') if isinstance(end_date, str) else end_date
-
+            s_dt = datetime.strptime(start_date, '%Y-%m-%d')
+            e_dt = datetime.strptime(end_date, '%Y-%m-%d')
             if s_dt > e_dt:
-                # Use a key like 'date_error'
                 flash("date_error", "error")
                 return redirect(url_for("dashboard"))
-
-            # SQL Query အတွက် String Format ပြန်ပြောင်းထားရန် (အရေးကြီးဆုံး)
             start_date = s_dt.strftime("%Y-%m-%d")
             end_date = e_dt.strftime("%Y-%m-%d")
         except (ValueError, TypeError):
-            # Date format မှားယွင်းပါက Error မတက်အောင် ကျော်သွားပါ
-            pass
-    # ဒီလအတွက် ဝင်ငွေ/ထွက်ငွေ (Saving Rate အတွက်)
+            start_date, end_date = None, None
+
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+
+    # 3. Monthly Metrics (Saving Rate & Comparison)
     cursor.execute("SELECT SUM(amount) FROM income WHERE user_id=? AND strftime('%Y-%m', date)=?", (user_id, this_month))
     this_month_income = cursor.fetchone()[0] or 0
     cursor.execute("SELECT SUM(amount) FROM expenses WHERE user_id=? AND strftime('%Y-%m', date)=?", (user_id, this_month))
     this_month_expense = cursor.fetchone()[0] or 0
-
-
-    # ပြီးခဲ့တဲ့လအတွက် ထွက်ငွေ (Comparison အတွက်)
     cursor.execute("SELECT SUM(amount) FROM expenses WHERE user_id=? AND strftime('%Y-%m', date)=?", (user_id, last_month))
     last_month_expense = cursor.fetchone()[0] or 0
-    # ၁။ Saving Rate တွက်ချက်ခြင်း
+
+    # Saving Rate Calculation
+    saving_rate = 0
     if this_month_income > 0:
-       # ပထမဦးစွာ ရာခိုင်နှုန်းကို တွက်ပါ
-        calculated_rate = ((this_month_income - this_month_expense) / this_month_income) * 100
-        
-        # min() ထဲမှာ တွက်လို့ရတဲ့နှုန်း နဲ့ 100 ကို နှိုင်းယှဉ်ပြီး အနည်းဆုံးကို ယူပါ
-        # ပြီးမှ round() နဲ့ ဒသမ ၁ နေရာ ဖြတ်ပါ
-        saving_rate = round(min(calculated_rate, 100), 1)
-       
-    else:
-        saving_rate = 0
-        
-        
-        # --- ၆။ Savings Goals Summary ---
-    # စုစုပေါင်း စုမိငွေ (Total Amount Saved in Goals)
-    cursor.execute("SELECT SUM(current_amount) FROM savings_goals WHERE user_id=?", (user_id,))
-    total_saved_in_goals = cursor.fetchone()[0] or 0
+        raw_rate = ((this_month_income - this_month_expense) / this_month_income) * 100
+        saving_rate = round(min(max(raw_rate, 0), 100), 1)
 
-    # Goal တစ်ခုချင်းစီရဲ့ အချက်အလက်များကို ဆွဲထုတ်ခြင်း
-    cursor.execute("SELECT id, goal_name, target_amount, current_amount FROM savings_goals WHERE user_id=?", (user_id,))
-    currentgoals = cursor.fetchall()    
-
-
- # expense comparison testing
-# Intent: ဒီလ ဘာမှမသုံးရင် 0% ပြရန်၊ အရင်လနှင့်နှိုင်းယှဉ်၍ 100% ထက်မကျော်သော Realistic Data ပြရန်။
-    if this_month_expense == 0:
-        # ဒီလမှာ အသုံးစရိတ် တစ်ပြားမှ မရှိသေးရင် အမြဲတမ်း 0% ပဲ ပြမယ်
-        diff_percent = 0.0
-
-    elif last_month_expense > 0:
-        # အရင်လက အသုံးစရိတ် ရှိခဲ့ရင် ပုံမှန် Percent တွက်နည်းကို သုံးမယ်
-        raw_diff = ((this_month_expense - last_month_expense) / last_month_expense) * 100
-        
-        if raw_diff > 0:
-            # အသုံးစရိတ် တိုးလာတဲ့အခါမှာ အများဆုံး 100% မှာပဲ ကန့်သတ် (Cap) မယ်
-            diff_percent = min(round(raw_diff, 1), 100.0)
+    # Expense Comparison (Diff Percent)
+    diff_percent = 0
+    if this_month_expense > 0:
+        if last_month_expense > 0:
+            raw_diff = ((this_month_expense - last_month_expense) / last_month_expense) * 100
+            diff_percent = min(round(raw_diff, 1), 100.0) if raw_diff > 0 else round(raw_diff, 1)
+        elif this_month_income > 0:
+            diff_percent = min(round((this_month_expense / this_month_income) * 100, 1), 100.0)
         else:
-            # အသုံးစရိတ် လျော့သွားရင်တော့ (အနှုတ်တန်ဖိုးကို) အရှိအတိုင်း ပြမယ်
-            diff_percent = round(raw_diff, 1)
-
-    else:
-        # အရင်လက အသုံးစရိတ် (၀) ဖြစ်နေပြီး ဒီလမှာ စသုံးလာတဲ့ အခြေအနေ
-        if this_month_income > 0:
-            # ဝင်ငွေရှိရင် ဝင်ငွေနဲ့ နှိုင်းယှဉ်ပြီး သင့်လျော်တဲ့ Growth ကို တွက်မယ်
-            relative_usage = (this_month_expense / this_month_income) * 100
-            diff_percent = min(round(relative_usage, 1), 100.0)
-        else:
-            # ဝင်ငွေရော အရင်လစရိတ်ရော မရှိဘဲ သုံးနေရင်တော့ အမြင့်ဆုံး 100% လို့ သတ်မှတ်မယ်
             diff_percent = 100.0
-    
-        
- 
 
-    # --- ၃။ Total Summaries (With Date Filtering) ---
+    # 4. Total Summaries (Filtered)
     filter_sql = "WHERE user_id = ?"
     params = [user_id]
-
     if start_date and end_date:
         filter_sql += " AND date BETWEEN ? AND ?"
-        params = [user_id, start_date, end_date]
+        params += [start_date, end_date]
 
-    # ၂။ Total Summaries တွက်ချက်ခြင်း
     cursor.execute(f"SELECT SUM(amount) FROM income {filter_sql}", params)
     total_income = cursor.fetchone()[0] or 0
-    
     cursor.execute(f"SELECT SUM(amount) FROM expenses {filter_sql}", params)
     total_expense = cursor.fetchone()[0] or 0
-    
-    
-      # --- ၆။ Savings Goals ---
-    
-   # ၁။ Savings Goals အားလုံးထဲမှာ စုထားတဲ့ စုစုပေါင်းပမာဏကို အရင်တွက်ပါ
+
+    # 5. Savings & Balance
     cursor.execute("SELECT SUM(current_amount) FROM savings_goals WHERE user_id=?", (user_id,))
-    savings= cursor.fetchone()[0] or 0
-
-    # ၂။ Balance ကို (ဝင်ငွေ - ထွက်ငွေ - စုငွေ) ပုံစံဖြင့် တွက်ပါ
-    # ဤ balance သည် User အမှန်တကယ် လက်ဝယ်ရှိပြီး သုံးစွဲနိုင်သော 'Free Cash' ဖြစ်သည်
-    available_use_balance = total_income - total_expense - savings
-
-    total_balance=total_income - total_expense
+    savings_total = cursor.fetchone()[0] or 0
     
-    # ၃။ Records များဆွဲထုတ်ခြင်း (Pagination အတွက် LIMIT/OFFSET ပါသည်)
-    pagination_params = params + [per_page, offset]
-    cursor.execute(f"SELECT id, category, amount, date, description FROM income {filter_sql} ORDER BY date DESC LIMIT ? OFFSET ?", pagination_params)
-    income_records = cursor.fetchall()
+    total_balance = total_income - total_expense
+    available_use_balance = total_balance - savings_total
 
-    cursor.execute(f"SELECT id, category, amount, date, description FROM expenses {filter_sql} ORDER BY date DESC LIMIT ? OFFSET ?", pagination_params)
-    expense_records = cursor.fetchall()
-
-    # ၄။ Pagination Counts တွက်ချက်ခြင်း
+    # 6. Pagination & Records (Using separate offsets)
+    # Income Records
     cursor.execute(f"SELECT COUNT(*) FROM income {filter_sql}", params)
     income_count = cursor.fetchone()[0]
-    total_income_pages = (income_count + per_page - 1) // per_page
+    total_income_pages = math.ceil(income_count / per_page)
+    
+    cursor.execute(f"SELECT id, category, amount, date, description FROM income {filter_sql} ORDER BY date DESC LIMIT ? OFFSET ?", params + [per_page, inc_offset])
+    income_records = cursor.fetchall()
 
+    # Expense Records
     cursor.execute(f"SELECT COUNT(*) FROM expenses {filter_sql}", params)
     expense_count = cursor.fetchone()[0]
-    total_expense_pages = (expense_count + per_page - 1) // per_page
+    total_expense_pages = math.ceil(expense_count / per_page)
     
+    cursor.execute(f"SELECT id, category, amount, date, description FROM expenses {filter_sql} ORDER BY date DESC LIMIT ? OFFSET ?", params + [per_page, exp_offset])
+    expense_records = cursor.fetchall()
+
+    # 7. Goals Data
     cursor.execute("SELECT id, user_id, goal_name, target_amount, current_amount FROM savings_goals WHERE user_id=?", (user_id,))
     goals = cursor.fetchall()
+    
     conn.close()
 
     return render_template(
@@ -1110,10 +1070,11 @@ def dashboard():
         total_income=total_income,
         total_expense=total_expense,
         total_balance=total_balance,
-        available_use_balance=available_use_balance ,
+        available_use_balance=available_use_balance,
         income_records=income_records,
         expense_records=expense_records,
-        page=page,
+        inc_page=inc_page,
+        exp_page=exp_page,
         total_income_pages=total_income_pages,
         total_expense_pages=total_expense_pages,
         start_date=start_date,
@@ -1123,8 +1084,7 @@ def dashboard():
         diff_percent=diff_percent,
         this_month_expense=this_month_expense,
         goals=goals,
-        savings=savings,
-        currentgoals=currentgoals
+        savings=savings_total
     )
 # @app.route("/dashboard")
 # def dashboard():
